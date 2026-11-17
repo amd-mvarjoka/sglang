@@ -28,18 +28,19 @@ MB = 1024 * 1024
 
 class _FakeFlyDSLInt4:
     instances = []
+    min_bytes = 128 * 1024  # AITER's QUANT_MIN_PAYLOAD_BYTES
 
     def __init__(self, *, group=None, device=None, rank=0, world_size=8):
         self.init_kwargs = dict(
             group=group, device=device, rank=rank, world_size=world_size
         )
-        self.compiled = []
+        self.preloaded = []
         self.allreduce_calls = 0
         self.closed = False
         _FakeFlyDSLInt4.instances.append(self)
 
-    def compile(self, inp, out):
-        self.compiled.append((inp.dtype, inp.numel()))
+    def preload(self, *, payload_range=None):
+        self.preloaded.append(payload_range)
 
     def allreduce(self, inp, out):
         self.allreduce_calls += 1
@@ -107,6 +108,12 @@ class TestFlyDSLInt4Dispatch(CustomTestCase):
     def test_misaligned_output_stays_on_hip(self):
         out = _bf16(MB + 16)[4 : MB + 4]
         self.assertEqual(self._dispatch(_bf16(MB), out=out), (0, 1))
+
+    def test_below_the_aiter_floor_stays_on_hip(self):
+        # AITER's allreduce raises under min_bytes instead of running slowly.
+        floor = _FakeFlyDSLInt4.min_bytes
+        self.assertEqual(self._dispatch(_bf16(floor // 2 - 8)), (0, 1))
+        self.assertEqual(self._dispatch(_bf16(floor // 2)), (1, 0))
 
     def test_no_flydsl_communicator_stays_on_hip(self):
         quick_reduce = _make_quick_reduce()
@@ -207,11 +214,8 @@ class TestFlyDSLInt4Init(CustomTestCase):
         self._modules.start()
         self._arch = patch.object(qr_mod, "flydsl_int4_arch_available", lambda: True)
         self._arch.start()
-        self._sync = patch.object(torch.cuda, "synchronize", lambda *args: None)
-        self._sync.start()
 
     def tearDown(self):
-        self._sync.stop()
         self._arch.stop()
         self._modules.stop()
 
@@ -234,14 +238,29 @@ class TestFlyDSLInt4Init(CustomTestCase):
             quick_reduce._init_flydsl_int4()
         return quick_reduce
 
-    def test_int4_with_aiter_builds_and_compiles(self):
+    def test_int4_with_aiter_builds_and_preloads(self):
         quick_reduce = self._init()
         fake = quick_reduce._flydsl_int4
         self.assertIsInstance(fake, _FakeFlyDSLInt4)
         self.assertEqual(fake.init_kwargs["rank"], 0)
         self.assertEqual(fake.init_kwargs["world_size"], 8)
         self.assertIs(fake.init_kwargs["group"], quick_reduce.group)
-        self.assertEqual(fake.compiled, [(torch.bfloat16, MB)])
+        # Every size quick_all_reduce can route to FlyDSL, not just the
+        # dispatcher's window: nothing may JIT under CUDA graph capture.
+        self.assertEqual(fake.preloaded, [(fake.min_bytes, 2048 * MB)])
+
+    def test_preload_stops_at_the_four_gib_window(self):
+        quick_reduce = _make_quick_reduce()
+        quick_reduce.qr_max_size = 8 * 1024 * MB
+        with (
+            envs.SGLANG_USE_AITER.override(True),
+            envs.SGLANG_ROCM_FLYDSL_QUICK_REDUCE.override(True),
+        ):
+            quick_reduce._init_flydsl_int4()
+        self.assertEqual(
+            quick_reduce._flydsl_int4.preloaded,
+            [(_FakeFlyDSLInt4.min_bytes, QuickAllReduce._FLYDSL_MAX_SIZE)],
+        )
 
     def test_min_size_defaults_per_world_size(self):
         # The FP16 INT4 row of _QR_MIN_SIZE: 1 MiB at TP2, 2 MiB at TP4/TP8.
@@ -259,6 +278,10 @@ class TestFlyDSLInt4Init(CustomTestCase):
     def test_min_size_env_overrides_the_default(self):
         quick_reduce = self._init(min_size_kb=8192)
         self.assertEqual(quick_reduce._flydsl_min_size, 8 * MB)
+
+    def test_min_size_env_cannot_go_under_the_aiter_floor(self):
+        quick_reduce = self._init(min_size_kb=64)
+        self.assertEqual(quick_reduce._flydsl_min_size, _FakeFlyDSLInt4.min_bytes)
 
     def test_other_codecs_do_not_build(self):
         for level in (QuickReduceRegime.FP, QuickReduceRegime.INT6):
