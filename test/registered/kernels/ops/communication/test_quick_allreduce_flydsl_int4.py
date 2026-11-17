@@ -31,9 +31,10 @@ SQNR_MIN_DB = 18.0
 TILE_SQNR_MIN_DB = 8.0
 TILE_ELEMS = 32 * 1024 // 2
 
-# (tokens, hidden). (3, 7168) is not a whole number of tiles; (9216, 4096)
-# needs more tiles than the persistent grid, so it runs the super-tile kernel.
-SHAPES = [(3, 7168), (512, 7168), (9216, 4096)]
+# (tokens, hidden). (11, 7168) is not a whole number of tiles and sits just
+# above AITER's 128 KiB floor; (9216, 4096) needs more tiles than the
+# persistent grid, so it runs the super-tile kernel.
+SHAPES = [(11, 7168), (512, 7168), (9216, 4096)]
 
 
 def _get_open_port() -> int:
@@ -212,7 +213,7 @@ class TestQuickAllReduceFlyDSLInt4(CustomTestCase):
         for process in processes:
             process.start()
 
-        # The first FlyDSL launch JIT-compiles the kernels.
+        # QuickAllReduce JIT-compiles the FlyDSL kernels at init (preload).
         deadline = time.monotonic() + 300
         for process in processes:
             process.join(max(0, deadline - time.monotonic()))

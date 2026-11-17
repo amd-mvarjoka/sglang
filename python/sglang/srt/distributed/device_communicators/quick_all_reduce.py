@@ -265,23 +265,28 @@ class QuickAllReduce:
             rank=self.rank,
             world_size=self.world_size,
         )
-        # compile() runs a real all-reduce on every rank. It moves the JIT
-        # out of the first prefill and out of CUDA graph capture; sizes are
-        # runtime arguments, so one payload covers every later call.
-        warmup = torch.zeros(MB, dtype=torch.bfloat16, device=self.device)
-        self._flydsl_int4.compile(warmup, torch.empty_like(warmup))
-        torch.cuda.synchronize(self.device)
+        # Every payload size quick_all_reduce can hand to FlyDSL, so that no
+        # JIT compile or module load lands in the first prefill or in CUDA
+        # graph capture. Local to this rank; nothing is launched.
+        self._flydsl_int4.preload(
+            payload_range=(
+                self._flydsl_int4.min_bytes,
+                min(self.qr_max_size, self._FLYDSL_MAX_SIZE),
+            )
+        )
         min_size_kb = envs.SGLANG_ROCM_FLYDSL_QUICK_REDUCE_MIN_SIZE_KB.get()
         if min_size_kb > 0:
-            self._flydsl_min_size = min_size_kb * 1024
+            min_size = min_size_kb * 1024
         else:
             # The HIP INT4 window of the FP16 table: where INT4 quick-reduce
             # starts to beat the custom all-reduce, and FlyDSL is faster
             # than HIP from there up. The table is read as FP16 regardless
             # of ROCM_QUICK_REDUCE_CAST_BF16_TO_FP16, which FlyDSL ignores.
-            self._flydsl_min_size = self._QR_MIN_SIZE[(torch.float16, self.world_size)][
+            min_size = self._QR_MIN_SIZE[(torch.float16, self.world_size)][
                 QuickReduceRegime.INT4.value
             ]
+        # AITER refuses payloads under its own floor (128 KiB by default).
+        self._flydsl_min_size = max(min_size, self._flydsl_int4.min_bytes)
         logger.info(
             "Using AITER FlyDSL INT4 QuickReduce for contiguous BF16 payloads "
             "of %d KiB and up, ahead of the custom all-reduce. With AITER "
@@ -349,8 +354,9 @@ class QuickAllReduce:
 
         It takes BF16 only (FP16 stays on HIP) and, unlike the HIP kernels,
         needs dense 16-byte-aligned buffers: is_weak_contiguous in
-        should_quick_allreduce admits tensors it would reject. ``out=None``
-        stands for the ``empty_like(inp)`` that ``quick_all_reduce`` allocates.
+        should_quick_allreduce admits tensors it would reject. It also raises
+        on payloads under its ``min_bytes``. ``out=None`` stands for the
+        ``empty_like(inp)`` that ``quick_all_reduce`` allocates.
         """
         if self._flydsl_int4 is None:
             return False
@@ -360,6 +366,7 @@ class QuickAllReduce:
             or not inp.is_contiguous()
             or inp.data_ptr() % 16 != 0
             or nbytes % 16 != 0
+            or nbytes < self._flydsl_int4.min_bytes
             or nbytes > self._FLYDSL_MAX_SIZE
         ):
             return False

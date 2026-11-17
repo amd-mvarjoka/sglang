@@ -1302,7 +1302,7 @@ class Envs:
     # Smallest payload (KiB) sent to FlyDSL INT4. 0 uses the per-TP-size
     # default (1 MiB at TP2, 2 MiB at TP4/TP8): below it the custom
     # all-reduce is faster. INT4 is lossy, so raising it also keeps more
-    # all-reduces exact, e.g. decode batches.
+    # all-reduces exact, e.g. decode batches. Never below AITER's 128 KiB floor.
     SGLANG_ROCM_FLYDSL_QUICK_REDUCE_MIN_SIZE_KB = EnvInt(0)
     SGLANG_AMD_FLYDSL_MEGA_MOE_MTPR = EnvInt(8192)
     # Smaller MegaMoEV2 capacity for decode steps; a step with an extend on any
