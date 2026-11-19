@@ -12,7 +12,6 @@ from sglang.kernels.ops.attention.dsa.head_gate import indexer_q_quant_head_gate
 from sglang.srt.layers.attention.dsa import dsa_indexer_hip
 from sglang.srt.layers.attention.dsa.utils import aiter_can_use_preshuffle_paged_mqa
 from sglang.srt.layers.cp.utils import is_cp_active
-from sglang.srt.runtime_context import get_exec
 
 
 def make_rocm_nope_prologue(indexer) -> Optional[RocmNoPEPrologue]:
@@ -24,7 +23,7 @@ def make_rocm_nope_prologue(indexer) -> Optional[RocmNoPEPrologue]:
     ):
         return RocmNoPEPrologue(
             mono_k_norm=aiter_can_use_preshuffle_paged_mqa()
-            and get_exec().kernel.enable_amd_monokernel
+            and dsa_indexer_hip.mono_k31_indexer_enabled()
         )
     return None
 

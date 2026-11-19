@@ -173,6 +173,18 @@ def verify_paged_mqa_logits(
 # ---- the monokernel's K3.1 indexer (--enable-amd-monokernel, gfx950, no rope)
 
 
+def mono_k31_indexer_enabled() -> bool:
+    """The monokernel's K3.1 indexer kernels run under --enable-amd-monokernel or
+    SGLANG_OPT_ROCM_K31_DSA_INDEXER."""
+    from sglang.srt.environ import envs
+    from sglang.srt.runtime_context import get_exec
+
+    return (
+        get_exec().kernel.enable_amd_monokernel
+        or envs.SGLANG_OPT_ROCM_K31_DSA_INDEXER.get()
+    )
+
+
 def hist_topk_workspace(indexer, config):
     """The monokernel's K3.1 indexer (no rope, its own projections): the paged logits
     with their histogram and the top-k in one launch (gfx950). Preallocate the
@@ -180,12 +192,11 @@ def hist_topk_workspace(indexer, config):
     from sglang.srt.layers.attention.dsa.utils import (
         aiter_can_use_preshuffle_paged_mqa,
     )
-    from sglang.srt.runtime_context import get_exec
 
     if not (
         aiter_can_use_preshuffle_paged_mqa()
         and indexer.skip_rope
-        and get_exec().kernel.enable_amd_monokernel
+        and mono_k31_indexer_enabled()
         and not indexer.use_gfx950_fused_indexer
     ):
         return None

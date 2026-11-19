@@ -1168,6 +1168,9 @@ class Envs:
     # gfx950 DFLASH MLA draft: the monokernel's grouped-head verify kernel without
     # --enable-amd-monokernel
     SGLANG_OPT_ROCM_DFLASH_MLA_DRAFT_VERIFY = EnvBool(False)
+    # gfx950 Kimi-K3.1 DSA indexer: the monokernel's fused logits + one-launch top-k
+    # and k_norm-fused index-K store without --enable-amd-monokernel
+    SGLANG_OPT_ROCM_K31_DSA_INDEXER = EnvBool(False)
     # GiB of gfx950 memory kept out of torch's allocator for HSA queue scratch (0: none)
     SGLANG_ROCM_RUNTIME_RESERVE_GB = EnvFloat(0.0)
     # Run the gfx950 TP4 quick all-reduce on the JIT build (quick_all_reduce_hip) instead of
