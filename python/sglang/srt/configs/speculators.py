@@ -145,6 +145,9 @@ def normalize_speculators_qwen3_dense_dspark_config(config: dict) -> Optional[di
             if name in aliases and aliases[name] is None:
                 del aliases[name]
             _check_alias(aliases, name, normalized[name], f"top-level {name}")
+    # Speculators drafts are trained on each tapped layer's raw output, not on a
+    # target-specific mixture such as Kimi-K3's AttnRes stream.
+    normalized.setdefault("dflash_config", {}).setdefault("aux_hidden_stream", "prefix")
 
     # Keep the canonical IDs as provenance, but emit just one decoder layout.
     # HF expands defaults (e.g. RoPE parameters) during construction, so keeping

@@ -144,6 +144,23 @@ class TestSpeculatorsDsparkConfig(CustomTestCase):
         reloaded = self._load_local_config(config.to_dict())
         self.assertEqual(reloaded.target_layer_ids, [7, 22, 38, 54, 69])
 
+    def test_raw_checkpoint_selects_the_prefix_aux_stream(self):
+        """This parser runs before the generic speculators loader and returns, so
+        it must select the raw stream the draft was trained on; an explicit choice
+        in the export wins.
+        """
+        from sglang.srt.speculative.dflash_utils import get_dflash_aux_hidden_stream
+
+        config = self._load_local_config(self._raw_config())
+        self.assertEqual(get_dflash_aux_hidden_stream(config), "prefix")
+        reloaded = self._load_local_config(config.to_dict())
+        self.assertEqual(get_dflash_aux_hidden_stream(reloaded), "prefix")
+
+        raw = self._raw_config()
+        raw["dflash_config"] = {"aux_hidden_stream": "attn_res"}
+        config = self._load_local_config(raw)
+        self.assertEqual(get_dflash_aux_hidden_stream(config), "attn_res")
+
     def test_conflicts_and_invalid_capture_ids_fail_before_loading(self):
         """Competing aliases must not silently override trained tensor or layer
         semantics; bool/float IDs must not be truncated into valid layer IDs.
