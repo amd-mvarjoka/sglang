@@ -1168,6 +1168,9 @@ class Envs:
     # gfx950 DFLASH MLA draft: the monokernel's grouped-head verify kernel without
     # --enable-amd-monokernel
     SGLANG_OPT_ROCM_DFLASH_MLA_DRAFT_VERIFY = EnvBool(False)
+    # gfx950 DSPARK draft: sliding-window GQA layers run AITER unified_attention
+    # (0: Triton extend_attention_fwd)
+    SGLANG_OPT_ROCM_DSPARK_DRAFT_UNIFIED_ATTN = EnvBool(True)
     # gfx950 Kimi-K3.1 DSA indexer: the monokernel's fused logits + one-launch top-k
     # and k_norm-fused index-K store without --enable-amd-monokernel
     SGLANG_OPT_ROCM_K31_DSA_INDEXER = EnvBool(False)

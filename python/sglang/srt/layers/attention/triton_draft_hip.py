@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import logging
 import math
 from typing import TYPE_CHECKING, Optional
 
 import torch
+import triton
+import triton.language as tl
 
 from sglang.kernels.ops.attention.mla_window_indices import mla_window_sparse_indices
 from sglang.srt.environ import envs
@@ -18,6 +21,8 @@ if TYPE_CHECKING:
     from sglang.srt.model_executor.forward_batch_info import ForwardBatch
     from sglang.srt.model_executor.model_runner import ModelRunner
     from sglang.srt.speculative.dflash_draft_ring import DFlashDraftKVRing
+
+logger = logging.getLogger(__name__)
 
 
 def init_draft_backend(backend: TritonAttnBackend, model_runner: ModelRunner) -> None:
@@ -56,6 +61,15 @@ def init_draft_backend(backend: TritonAttnBackend, model_runner: ModelRunner) ->
         # Each layer applies its own window there, so the backend builds no
         # window rail.
         backend.sliding_window_size = None
+    if (
+        algorithm.is_dspark()
+        and not backend.use_mla
+        and backend.dcp_size == 1
+        and backend.sliding_window_size is not None
+        and backend.sliding_window_size > 0
+        and envs.SGLANG_OPT_ROCM_DSPARK_DRAFT_UNIFIED_ATTN.get()
+    ):
+        backend.dspark_unified_attention = DsparkDraftUnifiedAttention.create(backend)
 
 
 def check_dcp_mla_draft(draft_hf_config) -> None:
@@ -83,6 +97,184 @@ def check_dcp_mla_draft(draft_hf_config) -> None:
             f"DFLASH mla drafts under --dcp-size > 1 (layer_types={layer_types}); "
             "serve full-attention drafts without DCP."
         )
+
+
+@triton.jit
+def _window_block_table_kernel(
+    rail_indptr,
+    rail_indices,
+    qo_indptr,
+    write_loc,
+    block_table,
+    block_table_stride,
+    seqused_k,
+    cu_seqlens_q,
+    BLOCK: tl.constexpr,
+):
+    # Row i: the request's window rail (its last prefix tokens), then the cache
+    # slots of its query tokens, so key j sits at position rail_start + j.
+    i = tl.program_id(0)
+    r0 = tl.load(rail_indptr + i)
+    rail_len = tl.load(rail_indptr + i + 1) - r0
+    q0 = tl.load(qo_indptr + i)
+    q1 = tl.load(qo_indptr + i + 1)
+    num_keys = rail_len + (q1 - q0)
+    tl.store(cu_seqlens_q + i, q0.to(tl.int32))
+    tl.store(cu_seqlens_q + i + 1, q1.to(tl.int32))
+    tl.store(seqused_k + i, num_keys.to(tl.int32))
+    row = block_table + i * block_table_stride
+    for start in range(0, num_keys, BLOCK):
+        offs = start + tl.arange(0, BLOCK)
+        in_rail = offs < rail_len
+        in_query = (offs >= rail_len) & (offs < num_keys)
+        ids = tl.load(rail_indices + r0 + offs, mask=in_rail, other=0)
+        ids = tl.where(
+            in_query,
+            tl.load(write_loc + q0 + offs - rail_len, mask=in_query, other=0),
+            ids,
+        )
+        tl.store(row + offs, ids.to(tl.int32), mask=offs < num_keys)
+
+
+class DsparkDraftUnifiedAttention:
+    """AITER unified_attention for the DSPARK draft's causal sliding-window GQA
+    verify, in place of Triton extend_attention_fwd.
+
+    The draft writes its query tokens' K/V before attending, so each request's
+    keys are its window rail followed by those slots. They go to the kernel as a
+    per-token block table (page size 1): the rail keeps the prefix positions
+    contiguous, so the causal and window masks see the same relative positions.
+    """
+
+    def __init__(self, backend: TritonAttnBackend, unified_attention):
+        self.backend = backend
+        self._unified_attention = unified_attention
+        self._block_table: Optional[torch.Tensor] = None
+        self._seqused_k: Optional[torch.Tensor] = None
+        self._cu_seqlens_q: Optional[torch.Tensor] = None
+        self._max_q = 0
+        # (forward_batch, layer_id, rail, write_loc) of the last table built; the
+        # next consecutive layer of the same forward reuses it.
+        self._table_key = None
+        self._logged = False
+
+    @classmethod
+    def create(cls, backend: TritonAttnBackend) -> Optional[DsparkDraftUnifiedAttention]:
+        try:
+            from aiter.ops.triton.attention.unified_attention import unified_attention
+        except ImportError:
+            logger.warning("DSPARK draft: AITER unified_attention unavailable.")
+            return None
+        return cls(backend, torch.compiler.disable(unified_attention))
+
+    def _ensure_buffers(self) -> None:
+        if self._block_table is not None:
+            return
+        backend = self.backend
+        rows = backend.kv_indptr.shape[0] - 1
+        self._max_q = max(
+            backend.num_draft_tokens or 0, backend.target_verify_num_tokens_per_req
+        )
+        width = max(backend.window_lengths.values()) + self._max_q
+        device = backend.device
+        self._block_table = torch.zeros(rows, width, dtype=torch.int32, device=device)
+        self._seqused_k = torch.zeros(rows, dtype=torch.int32, device=device)
+        self._cu_seqlens_q = torch.zeros(rows + 1, dtype=torch.int32, device=device)
+
+    def _write_loc(self, layer: RadixAttention, forward_batch: ForwardBatch):
+        backend = self.backend
+        loc = forward_batch.out_cache_loc
+        window_locs = backend._window_write_locs()
+        sub_pool = backend.kv_layers.route(layer.layer_id).sub_pool
+        if window_locs is not None and sub_pool in window_locs:
+            loc = window_locs[sub_pool]
+        return loc
+
+    def forward(
+        self,
+        q: torch.Tensor,
+        o: torch.Tensor,
+        layer: RadixAttention,
+        forward_batch: ForwardBatch,
+        kv_indptr: torch.Tensor,
+        kv_indices: torch.Tensor,
+        sliding_window_size: int,
+    ) -> bool:
+        """Write ``o`` and return True, or False for a batch this path cannot serve."""
+        backend = self.backend
+        max_q = backend.forward_metadata.max_extend_len
+        if not backend.window_lengths or layer.xai_temperature_len > 0:
+            return False
+        self._ensure_buffers()
+        k_cache = backend.kv_layers.read(layer.layer_id).key()
+        v_cache = backend.kv_layers.read(layer.layer_id).value()
+        bs = forward_batch.batch_size
+        if (
+            not isinstance(max_q, int)
+            or not 0 < max_q <= self._max_q
+            or bs > self._block_table.shape[0]
+            or q.dtype != torch.bfloat16
+            or k_cache.dtype != torch.bfloat16
+            or v_cache.dtype != torch.bfloat16
+            or k_cache.ndim != 3
+            or layer.qk_head_dim != layer.v_head_dim
+        ):
+            return False
+
+        write_loc = self._write_loc(layer, forward_batch)
+        key = self._table_key
+        if not (
+            key is not None
+            and key[0] is forward_batch
+            and key[1] == layer.layer_id - 1
+            and key[2] is kv_indices
+            and key[3] is write_loc
+        ):
+            _window_block_table_kernel[(bs,)](
+                kv_indptr,
+                kv_indices,
+                backend.forward_metadata.qo_indptr,
+                write_loc,
+                self._block_table,
+                self._block_table.stride(0),
+                self._seqused_k,
+                self._cu_seqlens_q,
+                BLOCK=256,
+            )
+        self._table_key = (forward_batch, layer.layer_id, kv_indices, write_loc)
+
+        num_kv_heads = k_cache.shape[1]
+        self._unified_attention(
+            q=q.view(-1, layer.tp_q_head_num, layer.qk_head_dim),
+            k=k_cache.view(-1, 1, num_kv_heads, layer.qk_head_dim),
+            v=v_cache.view(-1, 1, num_kv_heads, layer.v_head_dim),
+            out=o.view(-1, layer.tp_q_head_num, layer.v_head_dim),
+            cu_seqlens_q=self._cu_seqlens_q[: bs + 1],
+            max_seqlen_q=max_q,
+            seqused_k=self._seqused_k[:bs],
+            max_seqlen_k=self._block_table.shape[1],
+            softmax_scale=layer.scaling,
+            causal=True,
+            # Triton's sliding_window_size: keep q - k <= window (window + 1 keys).
+            window_size=(sliding_window_size, 0),
+            block_table=self._block_table[:bs],
+            softcap=0,
+            q_descale=None,
+            k_descale=None,
+            v_descale=None,
+        )
+        if not self._logged:
+            self._logged = True
+            logger.info(
+                "DSPARK draft attention on AITER unified_attention: %d query / %d KV "
+                "heads, head dim %d, window %d, %d query rows a request.",
+                layer.tp_q_head_num,
+                num_kv_heads,
+                layer.qk_head_dim,
+                sliding_window_size,
+                max_q,
+            )
+        return True
 
 
 class MlaDcpWindowVerify:

@@ -76,7 +76,10 @@ if _is_hip:
     from sglang.srt.layers.attention import triton_backend_hip as _hip
 
 if TYPE_CHECKING:
-    from sglang.srt.layers.attention.triton_draft_hip import MlaDcpWindowVerify
+    from sglang.srt.layers.attention.triton_draft_hip import (
+        DsparkDraftUnifiedAttention,
+        MlaDcpWindowVerify,
+    )
     from sglang.srt.layers.radix_attention import RadixAttention
     from sglang.srt.mem_cache.kv.alloc.iteration_ids import IterationIds
     from sglang.srt.model_executor.model_runner import ModelRunner
@@ -190,6 +193,8 @@ class TritonAttnBackend(AttentionBackend):
     verify_mla_draft_fwd: Optional[Callable[..., bool]] = None
     runs_decode: bool = True
     mla_dcp_window_verify: Optional[MlaDcpWindowVerify] = None
+    # Set for the gfx950 DSPARK draft by triton_draft_hip.init_draft_backend.
+    dspark_unified_attention: Optional[DsparkDraftUnifiedAttention] = None
     # Every window rail this backend builds: the sub-pool the window layers
     # read, with the window they attend over; set per instance in __init__.
     window_lengths: Mapping[str, int] = MappingProxyType({})
@@ -2009,6 +2014,26 @@ class TritonAttnBackend(AttentionBackend):
                 == IdSpaceKind.SLIDING_WINDOW
             )
             and self._gfx115_verify_attention(q, o, layer, forward_batch)
+        ):
+            return o
+
+        if (
+            self.dspark_unified_attention is not None
+            and forward_batch.forward_mode.is_target_verify()
+            and save_kv_cache
+            and k is not None
+            and causal
+            and custom_mask is None
+            and sinks is None
+            and score_mod is None
+            and not logits_soft_cap
+            and sliding_window_size > 0
+            and k_descale == 1.0
+            and v_descale == 1.0
+            and self.forward_metadata.qo_indptr is not None
+            and self.dspark_unified_attention.forward(
+                q, o, layer, forward_batch, kv_indptr, kv_indices, sliding_window_size
+            )
         ):
             return o
 
