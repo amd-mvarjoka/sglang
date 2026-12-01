@@ -36,6 +36,10 @@ class DsaGraphVariants:
         if seq_lens_cpu is not None and seq_lens_cpu.numel() > 0:
             # Plain decode maintains this host mirror without a D2H sync.
             batch_max_kv_len = int(seq_lens_cpu.max().item())
+        elif (bound := getattr(forward_batch, "max_seq_len_host", None)) is not None:
+            # Mirrorless verify (DSpark): a host upper bound only ever trades the
+            # dense graph for the sparse one, which serves any length.
+            batch_max_kv_len = int(bound)
         elif forward_batch.seq_lens is not None and forward_batch.seq_lens.numel() > 0:
             # Fallback: a single scalar reduction d2h (cheap, per-step).
             batch_max_kv_len = int(forward_batch.seq_lens.max().item())
